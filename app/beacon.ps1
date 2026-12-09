@@ -353,8 +353,8 @@ function Load-State {
             if ("$($o.PosPin)" -eq 'True') { $s.PosPin = $true }
             if ($null -ne $o.PosLeft -and "$($o.PosLeft)") { $s.PosLeft = [double]$o.PosLeft }
             if ($null -ne $o.PosTop -and "$($o.PosTop)") { $s.PosTop = [double]$o.PosTop }
-            # 时间模块（2026-11-24 KJ：启动就有）：**不看存档，永远启动即开**。
-            # 之前那版会用存档里的 false 把默认顶掉，导致关过一次之后每次启动都是关的——KJ 17:49 反馈的就是这个。
+            # 时间模块（2026-11-24 T0086：启动就有）：**不看存档，永远启动即开**。
+            # 之前那版会用存档里的 false 把默认顶掉，导致关过一次之后每次启动都是关的——T0086 17:49 反馈的就是这个。
             $s.ClockOpen = $true
             # 世界时钟清单（2026-11-23）：[{Name, Zone}]，Zone 是 Windows 时区 ID。
             # PS 5.1 的 ConvertFrom-Json 会把单元素数组还原成对象，所以外面一律 @() 再包一层。
@@ -1093,7 +1093,7 @@ if ($script:Clocks.Count -eq 0) {
         @{ Name = '多伦多';   Zone = 'America/Toronto' }
     )
 }
-# 时间模块每次启动都亮着；面板里关掉只影响本次运行，不写存档（KJ 2026-11-24 定：启动就有）
+# 时间模块每次启动都亮着；面板里关掉只影响本次运行，不写存档（T0086 2026-11-24 定：启动就有）
 $script:ClocksOpen = [bool]$state.ClockOpen
 # 固定位置优先：勾了「固定」就用那组坐标，不再跟随上次拖动
 if ($script:PosPin -and $null -ne $script:PosLeft -and $null -ne $script:PosTop) {
@@ -1794,7 +1794,7 @@ $SettingsBtn.Add_Click({
     if ($script:SetTab -eq 'clock') { Render-ClockList }
 })
 
-# ---------------------------------------------------------------- world clocks (2026-11-23 KJ)
+# ---------------------------------------------------------------- world clocks (2026-11-23 T0086)
 # 每个地区一个独立小窗，横排在缩小条下面。加一个地区就多一个窗，删了就少一个；
 # 缩小条上的时钟按钮只管开关，不改清单。
 $script:ClockWins  = @()
@@ -1886,7 +1886,7 @@ function New-ClockWindow {
     $bd.BorderThickness = '1'
     $bd.Padding         = '0'
 
-    # 2026-11-23 KJ：要「百叶窗」那种短横条 —— 左边地名，右边时间和日期。
+    # 2026-11-23 T0086：要「百叶窗」那种短横条 —— 左边地名，右边时间和日期。
     $dp = New-Object System.Windows.Controls.DockPanel
     $dp.LastChildFill = $true
     $dp.Margin = '13,0,11,0'
@@ -1945,7 +1945,7 @@ function Build-WorldClocks {
             $cw = New-ClockWindow
             $cw.Zone = $id
             $cw.TxtName.Text = $nm
-            # 2026-11-23 KJ：别在 Alt+Tab 里占一堆坑 —— 挂到主窗当 owned window，就只在主窗那一项里。
+            # 2026-11-23 T0086：别在 Alt+Tab 里占一堆坑 —— 挂到主窗当 owned window，就只在主窗那一项里。
             try { $cw.Owner = $w } catch {}
             $script:ClockWins += $cw
         } catch {
@@ -2154,7 +2154,7 @@ $ClockAddBtn.Add_Click({
 })
 
 # ---------------------------------------------------------------- lock / layer
-# 2026-11-22 KJ：开机默认就是「锁定」——点击穿透，桌面上只留一条淡的条子和右半边解锁键，
+# 2026-11-22 T0086：开机默认就是「锁定」——点击穿透，桌面上只留一条淡的条子和右半边解锁键，
 # 想动它就点一下解锁。以前默认是 false（未锁），每次启动都要手动锁一次。
 # 要改回去就把它设回 $false。
 $script:Locked = $true
@@ -2170,7 +2170,7 @@ public class OrbWin32 {
 }
 "@ -ErrorAction SilentlyContinue
 
-# 全屏检测（2026-11-23 KJ）：玩游戏时鼠标滑出游戏、落到这个条上，很烦。
+# 全屏检测（2026-11-23 T0086）：玩游戏时鼠标滑出游戏、落到这个条上，很烦。
 # 光看 SHQueryUserNotificationState 不准（桌面上也可能返回 2），所以直接问「前台窗口是不是铺满整个显示器」。
 Add-Type @"
 using System;
@@ -2196,7 +2196,7 @@ public class FsCheck {
     IntPtr h = GetForegroundWindow();
     if (h == IntPtr.Zero) return false;
     // 2026-11-25：最大化 ≠ 全屏。最大化的窗口比显示器大 8px（实测 Chrome 是 -8,-8,1928,1088），
-    // 四条边都盖住了显示器，于是「最大化着看网页」被当成全屏，穿透一路开着 —— KJ 报的
+    // 四条边都盖住了显示器，于是「最大化着看网页」被当成全屏，穿透一路开着 —— T0086 报的
     // 「锁着打开月历关不掉」就是这么来的。IsZoomed 只对最大化窗口为真，全屏游戏/F11 不受影响。
     if (IsZoomed(h)) return false;
     var sb = new StringBuilder(256);
@@ -2217,7 +2217,7 @@ public class FsCheck {
     return true;
   }
   // 只保留解锁：以前这里还有个 ClipToFullscreen 把光标锁进全屏那块屏，
-  // 副作用是全屏软件下鼠标出不了那块显示器（2026-11-23 KJ 报的），已删。
+  // 副作用是全屏软件下鼠标出不了那块显示器（2026-11-23 T0086 报的），已删。
   // 要「鼠标别落到条上」用 Set-ClickThrough 就够，不需要碰光标本身。
   public static void Unclip() { ClipCursor(IntPtr.Zero); }
 }
@@ -2258,7 +2258,7 @@ function Set-OnTop([bool]$on) {
 # while everything else on the bar lets the mouse reach the app underneath.
 $script:ClickThrough = $false
 
-# 2026-11-25 KJ：时钟那三条小窗也挡鼠标。它们只是显示，没有任何点击行为，挡在桌面上
+# 2026-11-25 T0086：时钟那三条小窗也挡鼠标。它们只是显示，没有任何点击行为，挡在桌面上
 # 纯粹是白吃别家窗口的点击 —— 所以小窗一律穿透，不跟锁定状态联动。
 function Set-WinTransparent($win, [bool]$on) {
     try {
@@ -2331,7 +2331,7 @@ function Set-NoActivate {
 }
 
 # WS_EX_TOOLWINDOW (0x80): 工具窗不进 Alt+Tab、也不进任务栏。
-# 2026-11-23 KJ：主窗和它那几个钟表窗在 Alt+Tab 里各占一格，烦。把主窗也标成工具窗，
+# 2026-11-23 T0086：主窗和它那几个钟表窗在 Alt+Tab 里各占一格，烦。把主窗也标成工具窗，
 # 连带 owned window 一起，Alt+Tab 里就彻底没有 beacon 了。
 function Set-ToolWindowFor($win) {
     try {
@@ -2377,7 +2377,7 @@ function Show-UnlockPatch {
             $uw.Add_MouseLeftButtonUp({
                 param($s, $ev)
                 $ev.Handled = $true
-                # 2026-11-23 KJ：锁定时四个按钮都要能点。窗内坐标减掉 5 的边距就是按钮区坐标，
+                # 2026-11-23 T0086：锁定时四个按钮都要能点。窗内坐标减掉 5 的边距就是按钮区坐标，
                 # 挨个比对打开时记下的矩形，落在谁身上就执行谁的动作。
                 $ax = 0.0
                 $ay = 0.0
@@ -2464,7 +2464,7 @@ function Update-LockUI {
 $w.Add_Loaded({
     try { Update-LockUI } catch {}
     Set-ToolWindow
-    # 2026-11-24 KJ：时间模块「启动就有」—— 开机按 state 记的开关直接亮出来，
+    # 2026-11-24 T0086：时间模块「启动就有」—— 开机按 state 记的开关直接亮出来，
     # 不用再去点那个时钟按钮。关掉过的人下次启动仍然是收着的。
     if ($script:ClockOpen) {
         try { Show-WorldClocks $true } catch { Write-Err 'clocks' }
@@ -3090,7 +3090,7 @@ function Build-Ics {
         if ($due -notmatch '^\d{4}-\d{2}-\d{2}$') { continue }
         $noteText = [string]$n.text
 
-        # 时间规则（KJ 定的）：备注里写了 HH:mm 就用它；没写就落到晚上 22:00。
+        # 时间规则（T0086 定的）：备注里写了 HH:mm 就用它；没写就落到晚上 22:00。
         # 时长：写了「X 小时 / X分钟」按它算，没写就一小时。
         $hh = 22; $mm = 0
         $tm = [regex]::Match($noteText, '(?<!\d)([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d)')
@@ -3319,7 +3319,7 @@ function Expand-Orb {
 
     $script:IsOpen = $true
 
-    # 2026-11-25 KJ：锁着的时候从托盘 / 托盘左键 / ctl 展开，主窗仍是穿透的，✕ 点不动。
+    # 2026-11-25 T0086：锁着的时候从托盘 / 托盘左键 / ctl 展开，主窗仍是穿透的，✕ 点不动。
     # 只有点补丁窗里那几个按钮才会顺手解除穿透，别的入口全漏。所以统一放在这里：
     # 锁着展开 = 临时看一眼（peek），必须可点；收起时 Collapse-Orb 会把穿透还回去。
     if ($script:Locked) { $script:PeekOpen = $true; Hide-UnlockPatch }
@@ -3357,7 +3357,7 @@ function Expand-Orb {
     $OrbView.Visibility = 'Collapsed'
     $PanelView.Visibility = 'Visible'
 
-    # 2026-11-23 KJ：面板一展开，那几个世界时钟的条正好压在面板上。先收起来，
+    # 2026-11-23 T0086：面板一展开，那几个世界时钟的条正好压在面板上。先收起来，
     # 收起面板时再按原来的开关状态还回去 —— 不能问都不问直接关掉，他可能是特意开着的。
     if ($script:ClockOpen) {
         $script:ClockResume = $true
