@@ -65,7 +65,13 @@ $settings = New-ScheduledTaskSettingsSet `
 Register-ScheduledTask -TaskName 'Beacon' -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings `
     -Description 'beacon: floating desktop widget (elevated for hardware sensors)' -Force | Out-Null
-Write-Host "[2/4] 计划任务已创建（登录时自动启动，最高权限）"
+# keep-alive: re-run the launcher every 5 minutes. The single-instance mutex turns a
+# run against a healthy process into a no-op, so this only ever costs one wscript start.
+$kaTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Days 3650)
+Register-ScheduledTask -TaskName 'Beacon-keepalive' -Action $action -Trigger $kaTrigger `
+    -Principal $principal -Settings $settings `
+    -Description 're-launches beacon if the process died; a no-op while it is healthy' -Force | Out-Null
+Write-Host "[2/4] 计划任务已创建（登录时自动启动，最高权限；另加 30 分钟保活）"
 
 # ---------------------------------------------------------------- drop the old startup shortcut
 $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\beacon.lnk'
@@ -91,6 +97,6 @@ Write-Host "  - 桌面上会出现一条悬浮长条，位置在屏幕右上角�
 Write-Host "  - 点「设置」齿轮可以粘贴 .ics 日历链接导入课程表"
 Write-Host "  - 第一次读 CPU 温度可能需要几秒"
 Write-Host ""
-Write-Host "卸载：删除计划任务「Beacon」和目录 $dst 即可。"
+Write-Host "卸载：删除计划任务「Beacon」「Beacon-keepalive」和目录 $dst 即可。"
 Write-Host ""
 Read-Host "按回车关闭"

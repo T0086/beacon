@@ -4,7 +4,7 @@
 > 想法与需求：KJ
 
 
-一个安静待在桌面角落的小工具：**课程表 + 备忘 + 系统指标**。
+一个安静待在桌面角落的小工具：**课程表 + 备忘 + 系统指标 + 鼠标电量**。
 
 PowerShell + WPF 写的，一个脚本跑起来，不编译、不装运行时。
 
@@ -16,7 +16,7 @@ PowerShell + WPF 写的，一个脚本跑起来，不编译、不装运行时。
 
 | 版本 | 说明 |
 |---|---|
-| **[beacon-1.0.0.zip](https://github.com/T0086/beacon/releases/download/v1.0.0/beacon-1.0.0.zip)** | 1.5 MB，解压后双击 `安装.bat` |
+| **[beacon-1.0.19.zip](https://github.com/T0086/beacon/releases/download/v1.0.19/beacon-1.0.19.zip)** | 解压后双击 `安装.bat` |
 
 或者从源码目录直接用（把 `app/` 拿去，自己建计划任务）。
 
@@ -32,6 +32,7 @@ PowerShell + WPF 写的，一个脚本跑起来，不编译、不装运行时。
 
 - 时间 / 日期 / 周几（三行，按醒目度排）
 - CPU 占用、CPU 温度、GPU 占用、RAM、天气
+- **鼠标电量**：小鼠标图标按百分比填充（实心剪影风）；≤30% 黄色、≤15% 红色。不依赖厂商驱动，默认每 10 分钟读一次（设置里可选 5 / 10 分钟）
 - **下一件事**：最近的课程或 deadline。deadline 前有绿/黄/红小球表示紧迫度
 - 锁定按钮（防误触）、层级切换（置顶 / 沉底）
 
@@ -40,15 +41,16 @@ PowerShell + WPF 写的，一个脚本跑起来，不编译、不装运行时。
 - **日程**：接下来 5 个上课日，按天分组
 - **月历**：点击日期画红圈，下方显示那天日程
 - **备忘**：输入框 + 日期选择；带日期的备忘会自动挂到对应那天的课程下
-- **设置**：粘贴 `.ics` 链接导入外部日历，每天 22:00 自动刷新
+- **设置**：显卡监控、鼠标电量（来源 / 刷新间隔）、出现位置、天气位置、世界时钟、日历订阅（粘贴 `.ics` 链接导入，每天 22:00 自动刷新）
 
 ## 依赖
 
-**零安装依赖**，所有东西都在包里：
+核心功能**零安装依赖**，所有东西都在包里；鼠标电量是可选功能，需要 Python：
 
 | 组件 | 用途 | 说明 |
 |---|---|---|
 | PowerShell 5.1 | 运行环境 | Windows 10/11 自带 |
+| Python 3 + [`hidapi`](https://pypi.org/project/hidapi/)（可选） | 鼠标电量 | 只需 `py -m pip install hidapi`；没装时电量显示 `--`，其它功能不受影响 |
 | [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) **0.9.3** | CPU/GPU 温度、GPU 占用 | 已内置于 `app/lib/`，MPL 2.0 |
 | `nvidia-smi` | GPU 占用（后备） | NVIDIA 驱动自带；没有就回落到 LHM |
 | [Open-Meteo](https://open-meteo.com) | 天气 | 免费接口，无需 key |
@@ -69,7 +71,7 @@ PowerShell + WPF 写的，一个脚本跑起来，不编译、不装运行时。
 安装脚本会：
 
 1. 复制 `app/` 到 `%LOCALAPPDATA%\beacon\`
-2. 建计划任务 `Beacon`（登录时以**最高权限**启动，不弹 UAC）
+2. 建计划任务 `Beacon` + `Beacon-keepalive`（登录时以**最高权限**启动，不弹 UAC；每 30 分钟保活）
 3. 移除可能存在的旧启动文件夹快捷方式
 4. 启动
 
@@ -84,7 +86,7 @@ PowerShell + WPF 写的，一个脚本跑起来，不编译、不装运行时。
 |---|---|
 | `notes.json` | 备忘（含 `due` 字段） |
 | `imported.json` | 导入的 ics 日历源 |
-| `state.json` | 窗口位置 |
+| `state.json` | 窗口位置、显卡选择、鼠标电量来源与刷新间隔、世界时钟等 |
 
 课程数据默认读 `..\desktop-calendar\schedule.json`。**没有这个文件也能跑**——日程区显示「没有更多课程」，可以靠「设置」导入 `.ics` 链接补上。
 
@@ -94,6 +96,7 @@ PowerShell + WPF 写的，一个脚本跑起来，不编译、不装运行时。
 - 需要管理员权限（计划任务），否则温度显示 `--°C`
 - 多屏且缩放不同时，鼠标命中可能有偏移（已加 `SetProcessDPIAware` 缓解）
 - 同一时间只允许一个实例（全局互斥量）
+- 鼠标电量目前只适配了雷蛇 HID 协议（默认读第一只可读到的雷蛇鼠标，有线 / 无线自动识别）；罗技等品牌留了检测入口但还没实现电量读取，换品牌需要在 `app/mouse-battery.py` 的 `PROVIDERS` 里加读取器；新的雷蛇型号把 PID 加进 `RAZER_PIDS`
 
 ## 许可
 

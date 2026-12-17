@@ -134,11 +134,22 @@ function Save-Sources($items) {
 $script:Sources = Load-Sources
 
 function Rebuild-Events {
+    # 2026-11-30：多来源合在一起时按「名字+开始时间」去重。学校的整学期 ics 和本周 ics
+    # 经常互相覆盖，重叠的部分在面板上是重复两行、导出到手机就是重复两节课。
     $all = @($Schedule)
     foreach ($s in $script:Sources) {
         if ($s.events) { $all += @($s.events) }
     }
-    $script:Events = $all
+    $seen = @{}
+    $uniq = @()
+    foreach ($e in $all) {
+        if ($null -eq $e) { continue }
+        $k = ([string]$e.title).ToLowerInvariant() + '|' + [string]$e.start
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        $uniq += $e
+    }
+    $script:Events = $uniq
 }
 Rebuild-Events
 
@@ -191,6 +202,59 @@ function Convert-VEvent($e) {
     }
 }
 
+# 2026-11-30：学校的 ics 里有些课是一条 VEVENT + RRULE（原来只留下第一次到今天那一条，
+# 于是「26 号应该有两节课」只显示一节）。这里把本次见得到的形状展开：
+#   FREQ=WEEKLY;INTERVAL=n;COUNT=k;BYDAY=XX  /  UNTIL=...
+# 其余形状（DAILY/MONTHLY/BYDAY 列表）暂时不猜，原样返回一条 —— 宁可少一条，不要编错。
+function Expand-Recurrence($ev, [string]$rrule) {
+    if (-not $ev -or -not $rrule) { return @($ev) }
+    if ($rrule -notmatch 'FREQ=WEEKLY') { return @($ev) }
+
+    $interval = 1
+    $m = [regex]::Match($rrule, 'INTERVAL=(\d+)')
+    if ($m.Success) { $interval = [int]$m.Groups[1].Value }
+
+    $limit = 0
+    $m = [regex]::Match($rrule, 'COUNT=(\d+)')
+    if ($m.Success) { $limit = [int]$m.Groups[1].Value }
+
+    $until = $null
+    $m = [regex]::Match($rrule, 'UNTIL=(\d{8}T?\d{0,6})')
+    if ($m.Success) { $until = Convert-IcsDate $m.Groups[1].Value }
+
+    # COUNT 和 UNTIL 都没写就不展开（免得跑成无限循环），最多 52 条封顶
+    if ($limit -le 0 -and -not $until) { $limit = 52 }
+    if ($limit -gt 260) { $limit = 260 }
+
+    $base = $null
+    try { $base = [datetime]::ParseExact([string]$ev.start, 'yyyy-MM-ddTHH:mm:ss', $null) } catch { return @($ev) }
+    if (-not $base) { return @($ev) }
+
+    $baseEnd = $null
+    if ($ev.end) {
+        try { $baseEnd = [datetime]::ParseExact([string]$ev.end, 'yyyy-MM-ddTHH:mm:ss', $null) } catch {}
+    }
+
+    $out = @()
+    for ($i = 0; $i -lt $limit; $i++) {
+        $st = $base.AddDays(7 * $interval * $i)
+        if ($until -and $st -gt $until) { break }
+        if ($st.Year -gt 2035) { break }
+        $en = $null
+        if ($baseEnd) { $en = $baseEnd.AddDays(7 * $interval * $i) }
+        $out += [pscustomobject]@{
+            title    = $ev.title
+            start    = $st.ToString('yyyy-MM-ddTHH:mm:ss')
+            end      = $(if ($en) { $en.ToString('yyyy-MM-ddTHH:mm:ss') } else { $null })
+            location = $ev.location
+            date     = $st.ToString('yyyy-MM-dd')
+            time     = $st.ToString('HH:mm')
+        }
+    }
+    if ($out.Count -eq 0) { return @($ev) }
+    return $out
+}
+
 function Parse-IcsText([string]$text) {
     $lines = $text -split "`r?`n"
     $un = New-Object System.Collections.ArrayList
@@ -207,7 +271,15 @@ function Parse-IcsText([string]$text) {
         elseif ($l -eq 'END:VEVENT') {
             if ($null -ne $cur) {
                 $ev = Convert-VEvent $cur
-                if ($ev) { $res += $ev }
+                if ($ev) {
+                    if ($cur.ContainsKey('RRULE')) {
+                        foreach ($r in @(Expand-Recurrence $ev $cur['RRULE'])) {
+                            if ($r) { $res += $r }
+                        }
+                    } else {
+                        $res += $ev
+                    }
+                }
             }
             $cur = $null
         }
@@ -299,6 +371,9 @@ function Save-Notes($items) {
     [System.IO.File]::WriteAllText($NotesPath, $json, (New-Object System.Text.UTF8Encoding($false)))
     # 自己写的盘，别让监视把它当外部改动又读一遍
     try { $script:NotesStamp = (Get-Item $NotesPath).LastWriteTimeUtc.Ticks } catch {}
+    # 2026-11-30：备忘也是手机那份 feed 的一部分，改了就立刻重建 export\beacon-merged.ics，
+    # 别等 22:00 才更新（否则加的 deadline 当天手机上看不到）。
+    try { [void](Save-MergedIcs) } catch {}
 }
 
 $Notes = Load-Notes
@@ -341,20 +416,23 @@ function Format-DueShort($key) {
 
 function Load-State {
     $s = @{ Left = $null; Top = $null; GpuPick = 'auto'; WeatherLat = $null; WeatherLon = $null
-            PosPin = $false; PosLeft = $null; PosTop = $null; Clocks = @(); ClockOpen = $true }
+            PosPin = $false; PosLeft = $null; PosTop = $null; Clocks = @(); ClockOpen = $true
+            MouseProvider = 'auto'; MouseIntervalMin = 10 }
     if (Test-Path $StatePath) {
         try {
             $o = Get-Content $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($null -ne $o.Left) { $s.Left = [double]$o.Left }
             if ($null -ne $o.Top)  { $s.Top  = [double]$o.Top }
             if ($null -ne $o.GpuPick -and "$($o.GpuPick)") { $s.GpuPick = [string]$o.GpuPick }
+            if ($null -ne $o.MouseProvider -and "$($o.MouseProvider)") { $s.MouseProvider = [string]$o.MouseProvider }
+            if ($null -ne $o.MouseIntervalMin -and "$($o.MouseIntervalMin)" -match '^\d+$') { $s.MouseIntervalMin = [int]$o.MouseIntervalMin }
             if ($null -ne $o.WeatherLat -and "$($o.WeatherLat)") { $s.WeatherLat = [double]$o.WeatherLat }
             if ($null -ne $o.WeatherLon -and "$($o.WeatherLon)") { $s.WeatherLon = [double]$o.WeatherLon }
             if ("$($o.PosPin)" -eq 'True') { $s.PosPin = $true }
             if ($null -ne $o.PosLeft -and "$($o.PosLeft)") { $s.PosLeft = [double]$o.PosLeft }
             if ($null -ne $o.PosTop -and "$($o.PosTop)") { $s.PosTop = [double]$o.PosTop }
-            # 时间模块（2026-11-24 T0086：启动就有）：**不看存档，永远启动即开**。
-            # 之前那版会用存档里的 false 把默认顶掉，导致关过一次之后每次启动都是关的——T0086 17:49 反馈的就是这个。
+            # 时间模块（2026-11-24 KJ：启动就有）：**不看存档，永远启动即开**。
+            # 之前那版会用存档里的 false 把默认顶掉，导致关过一次之后每次启动都是关的——KJ 17:49 反馈的就是这个。
             $s.ClockOpen = $true
             # 世界时钟清单（2026-11-23）：[{Name, Zone}]，Zone 是 Windows 时区 ID。
             # PS 5.1 的 ConvertFrom-Json 会把单元素数组还原成对象，所以外面一律 @() 再包一层。
@@ -375,6 +453,8 @@ function Save-State {
         Left       = [double]$w.Left
         Top        = [double]$w.Top
         GpuPick    = [string]$script:GpuPick
+        MouseProvider = [string]$script:MouseProvider
+        MouseIntervalMin = [int]$script:MouseIntervalMin
         WeatherLat = $script:WeatherLat
         WeatherLon = $script:WeatherLon
         PosPin     = [bool]$script:PosPin
@@ -448,6 +528,19 @@ $xaml = @'
             <TextBlock x:Name="OrbDay" Text="15" Foreground="#9A9AA0" FontSize="11"/>
             <TextBlock Text="·" Foreground="#4E4E54" FontSize="11" Margin="3,0"/>
             <TextBlock x:Name="OrbWd" Text="周日" Foreground="#6E6E73" FontSize="11"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,2,0,0" HorizontalAlignment="Left" ToolTip="鼠标电量">
+            <Grid x:Name="MouseIcon" Width="10" Height="14" VerticalAlignment="Center">
+              <Grid.Clip>
+                <RectangleGeometry Rect="0,0,10,14" RadiusX="5" RadiusY="5"/>
+              </Grid.Clip>
+              <Rectangle x:Name="MouseTrack" Width="10" Height="14" Fill="#3A404A"/>
+              <Rectangle x:Name="MouseFill" Width="10" Height="0" VerticalAlignment="Bottom" Fill="#8A8A90"/>
+              <Rectangle Width="1.8" Height="4.2" RadiusX="0.9" RadiusY="0.9" Fill="#14171C" VerticalAlignment="Top"
+                         HorizontalAlignment="Center" Margin="0,2.6,0,0"/>
+            </Grid>
+            <TextBlock x:Name="MouseText" Text="--" Foreground="#6E6E73" FontSize="10.5"
+                       Margin="4,0,0,0" VerticalAlignment="Center"/>
           </StackPanel>
         </StackPanel>
 
@@ -739,6 +832,10 @@ $settingsXaml = @'
                     Background="Transparent" Cursor="Hand">
               <TextBlock x:Name="NavGpuText" Text="显卡监控" FontSize="12" Foreground="#8A8A90"/>
             </Border>
+            <Border x:Name="NavMouse" Tag="mouse" CornerRadius="8" Padding="11,8" Margin="0,2,0,0"
+                    Background="Transparent" Cursor="Hand">
+              <TextBlock x:Name="NavMouseText" Text="鼠标电量" FontSize="12" Foreground="#8A8A90"/>
+            </Border>
             <Border x:Name="NavPos" Tag="pos" CornerRadius="8" Padding="11,8" Margin="0,2,0,0"
                     Background="Transparent" Cursor="Hand">
               <TextBlock x:Name="NavPosText" Text="出现位置" FontSize="12" Foreground="#8A8A90"/>
@@ -900,7 +997,7 @@ $settingsXaml = @'
             <StackPanel x:Name="SetPaneCal" Visibility="Collapsed">
               <TextBlock Text="日历订阅" Foreground="#F5F5F7" FontSize="13" FontWeight="SemiBold"
                          Margin="0,4,0,6"/>
-              <TextBlock Text="粘贴 .ics 链接（Google / Outlook / 学校教务都行）。"
+              <TextBlock Text="粘贴 .ics 链接，或点下面的「选 .ics 文件」挑本地文件。几个都行，全部合并成一份显示。"
                          Foreground="#6E6E73" FontSize="10.5" TextWrapping="Wrap" Margin="0,0,0,10"/>
               <Border CornerRadius="9" Background="#1FFFFFFF">
                 <Grid>
@@ -918,21 +1015,43 @@ $settingsXaml = @'
                           VerticalAlignment="Center"/>
                 </Grid>
               </Border>
+              <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                <Button x:Name="SetFileBtn" Content="选 .ics 文件" Background="#1FFFFFFF"
+                        Foreground="#F5F5F7" BorderThickness="0" FontSize="11.5"
+                        Padding="12,7" Cursor="Hand"/>
+                <Button x:Name="SetFileRefreshBtn" Content="立即刷新" Background="Transparent"
+                        Foreground="#0A84FF" BorderThickness="0" FontSize="11.5"
+                        Padding="10,7" Margin="4,0,0,0" Cursor="Hand"/>
+              </StackPanel>
               <TextBlock x:Name="SetStatus" Text="" Foreground="#8A8A90" FontSize="10.5"
                          Margin="2,8,0,0" TextWrapping="Wrap"/>
               <Button x:Name="SetExportBtn" Content="导出 .ics" Background="#1FFFFFFF"
                       Foreground="#F5F5F7" BorderThickness="0" FontSize="11.5"
                       Padding="12,7" Margin="0,12,0,0" HorizontalAlignment="Left" Cursor="Hand"/>
-              <TextBlock Text="把当前课程和带日期的备忘整合成一份 .ics，可以直接导进 Google / Apple / Outlook 日历。"
+              <TextBlock Text="「导出」存成文件，导进手机日历。「已导入的日历」每一项右边的「复制链接」= 把那条 ics 的订阅地址放进剪贴板，手机日历里「添加订阅日历」粘进去即可。"
                          Foreground="#6E6E73" FontSize="10" Margin="2,8,0,0" TextWrapping="Wrap"/>
               <TextBlock Text="已导入的日历" Foreground="#8A8A90" FontSize="10.5" Margin="0,16,0,8"/>
               <StackPanel x:Name="SetSourceList"/>
             </StackPanel>
 
+            <StackPanel x:Name="SetPaneMouse" Visibility="Collapsed">
+              <TextBlock Text="鼠标电量来源" Foreground="#F5F5F7" FontSize="13" FontWeight="SemiBold"
+                         Margin="0,4,0,10"/>
+              <WrapPanel x:Name="SetMouseRow"/>
+              <TextBlock x:Name="SetMouseHint" Text="" Foreground="#6E6E73" FontSize="10.5"
+                         Margin="2,8,0,0" TextWrapping="Wrap"/>
+              <TextBlock Text="刷新间隔" Foreground="#8A8A90" FontSize="10.5" Margin="0,14,0,6"/>
+              <WrapPanel x:Name="SetMouseIntRow"/>
+              <TextBlock Text="默认只读一只鼠标（自动选第一只读得到的）；低于等于 30% 变黄、15% 变红。"
+                         Foreground="#4E4E54" FontSize="10" Margin="2,10,0,0" TextWrapping="Wrap"/>
+              <TextBlock Text="换型号/品牌：新雷蛇把 PID 加进 mouse-battery.py 的 RAZER_PIDS；罗技等新品牌在 PROVIDERS 里加一个读取器即可（当前已适配雷蛇 HID，罗技只留了检测入口）。"
+                         Foreground="#4E4E54" FontSize="10" Margin="2,6,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+
             <StackPanel x:Name="SetPaneAbout" Visibility="Collapsed">
               <TextBlock Text="日程球 Beacon" Foreground="#F5F5F7" FontSize="14" FontWeight="SemiBold"
                          Margin="0,4,0,4"/>
-              <TextBlock Text="v1.0.15 · 日程 · 硬件监控 · 天气 · 世界时钟" Foreground="#6E6E73"
+              <TextBlock Text="v1.0.19 · 日程 · 硬件监控 · 天气 · 世界时钟 · 鼠标电量" Foreground="#6E6E73"
                          FontSize="10.5" TextWrapping="Wrap"/>
               <Border Margin="0,16,0,0" CornerRadius="9" Background="#12FFFFFF" Padding="12,10">
                 <StackPanel>
@@ -974,6 +1093,9 @@ $TempText  = $w.FindName('TempText')
 $GpuText   = $w.FindName('GpuText')
 $RamText   = $w.FindName('RamText')
 $WeatherText = $w.FindName('WeatherText')
+$MouseText   = $w.FindName('MouseText')
+$MouseIcon   = $w.FindName('MouseIcon')
+$MouseFill   = $w.FindName('MouseFill')
 $NextMain  = $w.FindName('NextMain')
 $NextSub   = $w.FindName('NextSub')
 $DueDot    = $w.FindName('DueDot')
@@ -1005,10 +1127,18 @@ $SetCloseBtn   = $sw.FindName('SetCloseBtn')
 $SetUrlInput   = $sw.FindName('SetUrlInput')
 $SetUrlHint    = $sw.FindName('SetUrlHint')
 $SetImportBtn  = $sw.FindName('SetImportBtn')
+$SetFileBtn    = $sw.FindName('SetFileBtn')
+$SetFileRefreshBtn = $sw.FindName('SetFileRefreshBtn')
 $SetStatus     = $sw.FindName('SetStatus')
 $SetSourceList = $sw.FindName('SetSourceList')
 $SetGpuRow     = $sw.FindName('SetGpuRow')
 $SetGpuHint    = $sw.FindName('SetGpuHint')
+$SetMouseRow   = $sw.FindName('SetMouseRow')
+$SetMouseIntRow = $sw.FindName('SetMouseIntRow')
+$SetMouseHint  = $sw.FindName('SetMouseHint')
+$SetPaneMouse  = $sw.FindName('SetPaneMouse')
+$NavMouse      = $sw.FindName('NavMouse')
+$NavMouseText  = $sw.FindName('NavMouseText')
 $SetLatInput    = $sw.FindName('SetLatInput')
 $SetLonInput    = $sw.FindName('SetLonInput')
 $SetLatPh       = $sw.FindName('SetLatPh')
@@ -1079,6 +1209,9 @@ try { Set-Content -Path $LockPath -Value (Get-Date -Format 'o') -Encoding UTF8 }
 $wa = [System.Windows.SystemParameters]::WorkArea
 $state = Load-State
 $script:GpuPick    = [string]$state.GpuPick
+$script:MouseProvider = [string]$state.MouseProvider
+$script:MouseIntervalMin = [int]$state.MouseIntervalMin
+if ($script:MouseIntervalMin -lt 1) { $script:MouseIntervalMin = 10 }
 $script:WeatherLat = $state.WeatherLat
 $script:WeatherLon = $state.WeatherLon
 $script:PosPin     = [bool]$state.PosPin
@@ -1093,7 +1226,7 @@ if ($script:Clocks.Count -eq 0) {
         @{ Name = '多伦多';   Zone = 'America/Toronto' }
     )
 }
-# 时间模块每次启动都亮着；面板里关掉只影响本次运行，不写存档（T0086 2026-11-24 定：启动就有）
+# 时间模块每次启动都亮着；面板里关掉只影响本次运行，不写存档（KJ 2026-11-24 定：启动就有）
 $script:ClocksOpen = [bool]$state.ClockOpen
 # 固定位置优先：勾了「固定」就用那组坐标，不再跟随上次拖动
 if ($script:PosPin -and $null -ne $script:PosLeft -and $null -ne $script:PosTop) {
@@ -1349,6 +1482,44 @@ function Update-NextThing {
     }
 }
 
+# ---------------------------------------------------------------- mouse battery (HID, no vendor app)
+$script:MouseBat     = $null
+$script:MouseBatRaw  = $null
+$script:MouseBatName = ''
+$script:MouseBatWhen = [datetime]::MinValue
+$script:PyExe        = ''
+
+function Update-MouseBattery {
+    try {
+        $prov = [string]$script:MouseProvider
+        if ($prov -eq 'off') { $script:MouseBat = $null; $script:MouseBatRaw = $null; $script:MouseBatName = ''; return }
+        $tool = Join-Path $Base 'mouse-battery.py'
+        if (-not (Test-Path $tool)) { return }
+        if (-not $script:PyExe) {
+            foreach ($c in @('py.exe', 'py', 'python.exe', 'python')) {
+                try { $g = Get-Command $c -ErrorAction Stop; if ($g -and $g.Source) { $script:PyExe = $g.Source; break } } catch {}
+            }
+            if (-not $script:PyExe) {
+                $cand = Join-Path $env:LOCALAPPDATA 'Programs\Python\Launcher\py.exe'
+                if (Test-Path $cand) { $script:PyExe = $cand }
+            }
+        }
+        if (-not $script:PyExe) { return }
+        $out = & $script:PyExe $tool --tsv --provider $prov 2>$null
+        $line = [string]($out | Select-Object -Last 1)
+        $m = [regex]::Match($line, '^\s*(\d+)\s+(\d+)(?:\s+(.*))?$')
+        if ($m.Success) {
+            $raw = [int]$m.Groups[2].Value
+            if ($raw -gt 0) {
+                $script:MouseBat    = [int]$m.Groups[1].Value
+                $script:MouseBatRaw = $raw
+                $script:MouseBatName = [string]$m.Groups[3].Value.Trim()
+            }
+            $script:MouseBatWhen = Get-Date
+        }
+    } catch {}
+}
+
 function Update-Orb {
     $now = Get-Date
     $OrbDay.Text = $now.Day.ToString()
@@ -1410,6 +1581,24 @@ function Update-Orb {
 
     Update-Weather
     $WeatherText.Text = $script:WeatherCache
+
+    if ($MouseText) {
+        if ($null -eq $script:MouseBat) {
+            $MouseText.Text = '--'
+            $MouseText.Foreground = Brush '#6E6E73'
+            if ($MouseFill) { $MouseFill.Height = 0 }
+            if ($MouseIcon) { $MouseIcon.ToolTip = '鼠标电量：未读到' }
+        } else {
+            $mc = $(if ($script:MouseBat -le 15) { '#FF453A' } elseif ($script:MouseBat -le 30) { '#FF9F0A' } else { '#8A8A90' })
+            $MouseText.Text = [string]$script:MouseBat + '%'
+            $MouseText.Foreground = Brush $mc
+            if ($MouseFill) {
+                $MouseFill.Height = [math]::Max(0.0, [math]::Min(14.0, 14.0 * $script:MouseBat / 100.0))
+                $MouseFill.Fill = Brush $mc
+            }
+            if ($MouseIcon) { $MouseIcon.ToolTip = ($(if ($script:MouseBatName) { $script:MouseBatName + ' · ' } else { '' }) + $script:MouseBat + '%') }
+        }
+    }
 
     Update-NextThing
 }
@@ -1660,6 +1849,7 @@ function Select-Pane([string]$key) {
     $script:SetTab = $key
     $rows = @(
         @{ k = 'gpu';   nav = $NavGpu;   txt = $NavGpuText;   pane = $SetPaneGpu },
+        @{ k = 'mouse'; nav = $NavMouse; txt = $NavMouseText; pane = $SetPaneMouse },
         @{ k = 'pos';   nav = $NavPos;   txt = $NavPosText;   pane = $SetPanePos },
         @{ k = 'loc';   nav = $NavLoc;   txt = $NavLocText;   pane = $SetPaneLoc },
         @{ k = 'clock'; nav = $NavClock; txt = $NavClockText; pane = $SetPaneClock },
@@ -1682,6 +1872,7 @@ function Select-Pane([string]$key) {
 }
 
 $NavGpu.Add_MouseLeftButtonUp({ Select-Pane 'gpu' })
+$NavMouse.Add_MouseLeftButtonUp({ Select-Pane 'mouse' })
 $NavPos.Add_MouseLeftButtonUp({ Select-Pane 'pos' })
 $NavLoc.Add_MouseLeftButtonUp({ Select-Pane 'loc' })
 $NavClock.Add_MouseLeftButtonUp({ Select-Pane 'clock'; Render-ClockList })
@@ -1697,6 +1888,17 @@ $SetUrlInput.Add_TextChanged({
 })
 
 $SetImportBtn.Add_Click({ Import-IcsSource })
+$SetFileBtn.Add_Click({ Import-IcsFiles })
+$SetFileRefreshBtn.Add_Click({
+    $SetStatus.Text = '正在刷新…'
+    $SetStatus.Foreground = Brush '#8A8A90'
+    Refresh-AllSources
+    Render-Settings
+    Render-Classes
+    Render-Month
+    $SetStatus.Text = '已刷新 ' + @($script:Sources).Count + ' 个来源'
+    $SetStatus.Foreground = Brush '#30D158'
+})
 $SetExportBtn  = $sw.FindName('SetExportBtn')
 $SetExportBtn.Add_Click({ Export-Ics })
 
@@ -1778,23 +1980,41 @@ $SetPosApplyBtn.Add_Click({
     }
 })
 
-$SettingsBtn.Add_Click({
-    if (-not $sw.IsVisible) {        $setLeft = $w.Left - 640 - 12
-        if ($setLeft -lt $wa.Left + 8) { $setLeft = $wa.Left + 8 }
-        $sw.Left = $setLeft
-        $sw.Top  = [math]::Max($wa.Top + 8, [math]::Min($w.Top, $wa.Top + $wa.Height - 620))
-        $sw.Show()
+function Show-SettingsWindow {
+    if (-not $sw.IsVisible) {
+        try {
+            $pt = New-Object System.Drawing.Point([int]$w.Left, [int]$w.Top)
+            $scrS = [System.Windows.Forms.Screen]::FromPoint($pt)
+            if (-not $scrS) { $scrS = [System.Windows.Forms.Screen]::PrimaryScreen }
+            $wa2 = $scrS.WorkingArea
+            $swW = [math]::Min(640, $wa2.Width - 16)
+            $swH = [math]::Min(600, $wa2.Height - 16)
+            if ($swW -lt 320) { $swW = 320 }
+            if ($swH -lt 300) { $swH = 300 }
+            $sw.Width = $swW
+            $sw.Height = $swH
+            $l = $w.Left - $swW - 12
+            if ($l -lt $wa2.Left + 8) { $l = $wa2.Left + 8 }
+            if (($l + $swW) -gt ($wa2.Right - 8)) { $l = $wa2.Right - 8 - $swW }
+            $t = [math]::Max($wa2.Top + 8, [math]::Min($w.Top, $wa2.Bottom - $swH - 8))
+            $sw.Left = $l
+            $sw.Top  = $t
+            $sw.Show() | Out-Null
+        } catch {
+            try { $sw.Show() | Out-Null } catch {}
+        }
     } else {
-        $sw.Activate()
+        try { $sw.Activate() } catch {}
     }
     try { $sw.Owner = $w } catch {}
     Set-ToolWindowFor $sw
     Render-Settings
     Select-Pane $script:SetTab
     if ($script:SetTab -eq 'clock') { Render-ClockList }
-})
+}
+$SettingsBtn.Add_Click({ Show-SettingsWindow })
 
-# ---------------------------------------------------------------- world clocks (2026-11-23 T0086)
+# ---------------------------------------------------------------- world clocks (2026-11-23 KJ)
 # 每个地区一个独立小窗，横排在缩小条下面。加一个地区就多一个窗，删了就少一个；
 # 缩小条上的时钟按钮只管开关，不改清单。
 $script:ClockWins  = @()
@@ -1886,7 +2106,7 @@ function New-ClockWindow {
     $bd.BorderThickness = '1'
     $bd.Padding         = '0'
 
-    # 2026-11-23 T0086：要「百叶窗」那种短横条 —— 左边地名，右边时间和日期。
+    # 2026-11-23 KJ：要「百叶窗」那种短横条 —— 左边地名，右边时间和日期。
     $dp = New-Object System.Windows.Controls.DockPanel
     $dp.LastChildFill = $true
     $dp.Margin = '13,0,11,0'
@@ -1945,7 +2165,7 @@ function Build-WorldClocks {
             $cw = New-ClockWindow
             $cw.Zone = $id
             $cw.TxtName.Text = $nm
-            # 2026-11-23 T0086：别在 Alt+Tab 里占一堆坑 —— 挂到主窗当 owned window，就只在主窗那一项里。
+            # 2026-11-23 KJ：别在 Alt+Tab 里占一堆坑 —— 挂到主窗当 owned window，就只在主窗那一项里。
             try { $cw.Owner = $w } catch {}
             $script:ClockWins += $cw
         } catch {
@@ -2154,7 +2374,7 @@ $ClockAddBtn.Add_Click({
 })
 
 # ---------------------------------------------------------------- lock / layer
-# 2026-11-22 T0086：开机默认就是「锁定」——点击穿透，桌面上只留一条淡的条子和右半边解锁键，
+# 2026-11-22 KJ：开机默认就是「锁定」——点击穿透，桌面上只留一条淡的条子和右半边解锁键，
 # 想动它就点一下解锁。以前默认是 false（未锁），每次启动都要手动锁一次。
 # 要改回去就把它设回 $false。
 $script:Locked = $true
@@ -2170,7 +2390,7 @@ public class OrbWin32 {
 }
 "@ -ErrorAction SilentlyContinue
 
-# 全屏检测（2026-11-23 T0086）：玩游戏时鼠标滑出游戏、落到这个条上，很烦。
+# 全屏检测（2026-11-23 KJ）：玩游戏时鼠标滑出游戏、落到这个条上，很烦。
 # 光看 SHQueryUserNotificationState 不准（桌面上也可能返回 2），所以直接问「前台窗口是不是铺满整个显示器」。
 Add-Type @"
 using System;
@@ -2196,7 +2416,7 @@ public class FsCheck {
     IntPtr h = GetForegroundWindow();
     if (h == IntPtr.Zero) return false;
     // 2026-11-25：最大化 ≠ 全屏。最大化的窗口比显示器大 8px（实测 Chrome 是 -8,-8,1928,1088），
-    // 四条边都盖住了显示器，于是「最大化着看网页」被当成全屏，穿透一路开着 —— T0086 报的
+    // 四条边都盖住了显示器，于是「最大化着看网页」被当成全屏，穿透一路开着 —— KJ 报的
     // 「锁着打开月历关不掉」就是这么来的。IsZoomed 只对最大化窗口为真，全屏游戏/F11 不受影响。
     if (IsZoomed(h)) return false;
     var sb = new StringBuilder(256);
@@ -2217,7 +2437,7 @@ public class FsCheck {
     return true;
   }
   // 只保留解锁：以前这里还有个 ClipToFullscreen 把光标锁进全屏那块屏，
-  // 副作用是全屏软件下鼠标出不了那块显示器（2026-11-23 T0086 报的），已删。
+  // 副作用是全屏软件下鼠标出不了那块显示器（2026-11-23 KJ 报的），已删。
   // 要「鼠标别落到条上」用 Set-ClickThrough 就够，不需要碰光标本身。
   public static void Unclip() { ClipCursor(IntPtr.Zero); }
 }
@@ -2258,7 +2478,7 @@ function Set-OnTop([bool]$on) {
 # while everything else on the bar lets the mouse reach the app underneath.
 $script:ClickThrough = $false
 
-# 2026-11-25 T0086：时钟那三条小窗也挡鼠标。它们只是显示，没有任何点击行为，挡在桌面上
+# 2026-11-25 KJ：时钟那三条小窗也挡鼠标。它们只是显示，没有任何点击行为，挡在桌面上
 # 纯粹是白吃别家窗口的点击 —— 所以小窗一律穿透，不跟锁定状态联动。
 function Set-WinTransparent($win, [bool]$on) {
     try {
@@ -2288,33 +2508,41 @@ function Set-ClickThrough([bool]$on) {
 
 # 2026-11-25：「该不该穿透」只在这里算，别在各个入口各写一遍（以前就写漏过入口）。
 #   面板开着 -> 永不穿透。这条是硬规矩：面板一旦穿透，✕ 点不动，只能杀进程。
-#   收起一条 -> 全屏 或 锁定 才穿透。
+#   收起一条 -> 锁定 才穿透。（2026-12-07 KJ：全屏不参与，beacon 只跟锁定开关走）
 $script:PeekOpen = $false
 function Update-ClickThrough {
-    try { Set-ClickThrough ((-not $script:IsOpen) -and ($script:FullScreen -or $script:Locked)) } catch {}
+    try { Set-ClickThrough ((-not $script:IsOpen) -and $script:Locked) } catch {}
     # 世界时钟小窗永远穿透（只显示、不接点击），新建的、刚 Show 出来的都在这条线上对齐
     foreach ($cw in @($script:ClockWins)) { Set-WinTransparent $cw $true }
 }
 
 $script:UnlockWin = $null
 
-# 全屏应用/游戏期间强制穿透：不管锁没锁，鼠标都碰不到这个条，游戏也不会被打断。
-# 退出全屏时按当前锁定状态还原。
+# 2026-12-07 KJ：全屏不影响 beacon 本身 —— 穿透/层级只归锁定开关。这里只负责判「是否全屏」，
+# 结果写进 fullscreen.json 给桌面那个小鲲球（desktop-orb）用。
 $script:FullScreen = $false
+$script:FsBeatAt = [datetime]::UtcNow.AddSeconds(-60)
 function Check-FullScreen {
     try {
         $fs = [bool][FsCheck]::IsFullscreen()
-        if ($fs -eq [bool]$script:FullScreen) { return }
+        $changed = ($fs -ne [bool]$script:FullScreen)
+        # 2026-11-29：这份文件除了"变化时写"，还要每 5 秒刷一次心跳。desktop-orb 靠它决定
+        # 要不要沉到全屏游戏下面；beacon 一挂文件就冻在 true，球会沉下去又点不到（它没有托盘）。
+        # 球那侧只认 30 秒内刷过的文件，所以这里必须持续刷。
+        if (-not $changed -and ([datetime]::UtcNow - $script:FsBeatAt).TotalSeconds -lt 5) { return }
+        $script:FsBeatAt = [datetime]::UtcNow
         $script:FullScreen = $fs
-        # 桌面那个小鲲球（desktop-orb）读这个文件来决定要不要吃鼠标 —— 它自己查不了前台窗口。
+        # 桌面那个小鲲球（desktop-orb）读这个文件：决定要不要吃鼠标、要不要降到全屏窗口下面 ——
+        # 它自己查不了前台窗口。
         try {
             $dir = Join-Path $env:USERPROFILE '.dsh\desktop-orb'
             if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
             $js = '{"fullscreen":' + $(if ($fs) { 'true' } else { 'false' }) + '}'
             [System.IO.File]::WriteAllText((Join-Path $dir 'fullscreen.json'), $js, (New-Object System.Text.UTF8Encoding($false)))
         } catch {}
+        if (-not $changed) { return }
         if (-not $fs) { try { [FsCheck]::Unclip() } catch {} }
-        Update-ClickThrough
+        # 2026-12-07：这里以前还调 Update-ClickThrough 强制穿透，KJ 说不要了 —— 全屏状态只给 orb 用。
     } catch {}
 }
 
@@ -2331,7 +2559,7 @@ function Set-NoActivate {
 }
 
 # WS_EX_TOOLWINDOW (0x80): 工具窗不进 Alt+Tab、也不进任务栏。
-# 2026-11-23 T0086：主窗和它那几个钟表窗在 Alt+Tab 里各占一格，烦。把主窗也标成工具窗，
+# 2026-11-23 KJ：主窗和它那几个钟表窗在 Alt+Tab 里各占一格，烦。把主窗也标成工具窗，
 # 连带 owned window 一起，Alt+Tab 里就彻底没有 beacon 了。
 function Set-ToolWindowFor($win) {
     try {
@@ -2377,7 +2605,7 @@ function Show-UnlockPatch {
             $uw.Add_MouseLeftButtonUp({
                 param($s, $ev)
                 $ev.Handled = $true
-                # 2026-11-23 T0086：锁定时四个按钮都要能点。窗内坐标减掉 5 的边距就是按钮区坐标，
+                # 2026-11-23 KJ：锁定时四个按钮都要能点。窗内坐标减掉 5 的边距就是按钮区坐标，
                 # 挨个比对打开时记下的矩形，落在谁身上就执行谁的动作。
                 $ax = 0.0
                 $ay = 0.0
@@ -2464,7 +2692,7 @@ function Update-LockUI {
 $w.Add_Loaded({
     try { Update-LockUI } catch {}
     Set-ToolWindow
-    # 2026-11-24 T0086：时间模块「启动就有」—— 开机按 state 记的开关直接亮出来，
+    # 2026-11-24 KJ：时间模块「启动就有」—— 开机按 state 记的开关直接亮出来，
     # 不用再去点那个时钟按钮。关掉过的人下次启动仍然是收着的。
     if ($script:ClockOpen) {
         try { Show-WorldClocks $true } catch { Write-Err 'clocks' }
@@ -2689,7 +2917,9 @@ function Render-Classes {
     foreach ($k in $keys) {
         Add-DayHeader $k
         if ($a.Classes.ContainsKey($k)) {
-            foreach ($e in @($a.Classes[$k])) { Add-ClassRow $e }
+            # 多个来源混在一起时顺序是「来源顺序」的，得按当天开始时间重排，否则屏幕上乱序
+            $dayEvents = @(@($a.Classes[$k]) | Sort-Object @{Expression={ [string]$_.start }}, @{Expression={ [string]$_.title }})
+            foreach ($e in $dayEvents) { Add-ClassRow $e }
         }
         if ($a.Notes.ContainsKey($k)) {
             foreach ($n in @($a.Notes[$k])) { Add-DeadlineRow $n }
@@ -2933,6 +3163,84 @@ function Render-Settings {
         $SetGpuHint.Text = '自动 = 优先独显，没有独显就用核显'
     }
 
+    # ---- mouse battery provider
+    $SetMouseRow.Children.Clear()
+    $mkMouseBtn = {
+        param($label, $value)
+        $b = New-Object System.Windows.Controls.Border
+        $b.CornerRadius = '7'
+        $b.Padding = '10,5,10,5'
+        $b.Margin = '0,0,6,0'
+        $b.Cursor = 'Hand'
+        $b.Tag = $value
+        $b.BorderThickness = '1'
+        if ("$($script:MouseProvider)" -eq "$value") {
+            $b.Background = Brush '#33FF9F0A'
+            $b.BorderBrush = Brush '#FF9F0A'
+        } else {
+            $b.Background = Brush '#14FFFFFF'
+            $b.BorderBrush = Brush 'Transparent'
+        }
+        $tb = New-Object System.Windows.Controls.TextBlock
+        $tb.Text = $label
+        $tb.FontSize = 10.5
+        $tb.Foreground = Brush $(if ("$($script:MouseProvider)" -eq "$value") { '#FFBF4A' } else { '#B0B0B6' })
+        $b.Child = $tb
+        $b.Add_MouseLeftButtonUp({
+            param($sender, $ev)
+            $script:MouseProvider = [string]$sender.Tag
+            Save-State
+            Update-MouseBattery
+            Render-Settings
+        })
+        $SetMouseRow.Children.Add($b) | Out-Null
+    }
+    & $mkMouseBtn '自动' 'auto'
+    & $mkMouseBtn '雷蛇 HID' 'razer'
+    & $mkMouseBtn '关闭' 'off'
+    if ($script:MouseProvider -eq 'off') {
+        $SetMouseHint.Text = '已关闭鼠标电量显示'
+    } elseif ($null -ne $script:MouseBat) {
+        $SetMouseHint.Text = '当前：' + $script:MouseBatName + ' · ' + $script:MouseBat + '%'
+    } else {
+        $SetMouseHint.Text = '没读到鼠标（鼠标可能在休眠，动一下再看）'
+    }
+
+    # ---- mouse battery refresh interval
+    $SetMouseIntRow.Children.Clear()
+    $mkIntBtn = {
+        param($label, $min)
+        $b = New-Object System.Windows.Controls.Border
+        $b.CornerRadius = '7'
+        $b.Padding = '10,5,10,5'
+        $b.Margin = '0,0,6,0'
+        $b.Cursor = 'Hand'
+        $b.Tag = $min
+        $b.BorderThickness = '1'
+        if ([int]$script:MouseIntervalMin -eq [int]$min) {
+            $b.Background = Brush '#33FF9F0A'
+            $b.BorderBrush = Brush '#FF9F0A'
+        } else {
+            $b.Background = Brush '#14FFFFFF'
+            $b.BorderBrush = Brush 'Transparent'
+        }
+        $tb = New-Object System.Windows.Controls.TextBlock
+        $tb.Text = $label
+        $tb.FontSize = 10.5
+        $tb.Foreground = Brush $(if ([int]$script:MouseIntervalMin -eq [int]$min) { '#FFBF4A' } else { '#B0B0B6' })
+        $b.Child = $tb
+        $b.Add_MouseLeftButtonUp({
+            param($sender, $ev)
+            $script:MouseIntervalMin = [int]$sender.Tag
+            try { $script:MouseBatTimer.Interval = [TimeSpan]::FromMinutes([double]$script:MouseIntervalMin) } catch {}
+            Save-State
+            Render-Settings
+        })
+        $SetMouseIntRow.Children.Add($b) | Out-Null
+    }
+    & $mkIntBtn '5 分钟' 5
+    & $mkIntBtn '10 分钟' 10
+
     # ---- appear position
     if ($script:PosPin -and $null -ne $script:PosLeft -and $null -ne $script:PosTop) {
         $SetPosXInput.Text = [string]$script:PosLeft
@@ -2978,9 +3286,12 @@ function Render-Settings {
         $g = New-Object System.Windows.Controls.Grid
         $c0 = New-Object System.Windows.Controls.ColumnDefinition
         $c1 = New-Object System.Windows.Controls.ColumnDefinition
-        $c1.Width = '22'
+        $c1.Width = 'Auto'
+        $c2 = New-Object System.Windows.Controls.ColumnDefinition
+        $c2.Width = '22'
         $g.ColumnDefinitions.Add($c0)
         $g.ColumnDefinitions.Add($c1)
+        $g.ColumnDefinitions.Add($c2)
 
         $sp = New-Object System.Windows.Controls.StackPanel
 
@@ -3010,8 +3321,39 @@ function Render-Settings {
         $x.Cursor = 'Hand'
         $x.HorizontalAlignment = 'Right'
         $x.VerticalAlignment = 'Center'
+        # 2026-11-30 KJ：「复制」要的是这条日历的订阅链接（粘到手机日历里订阅），
+        # 不是把整份日历内容复制出来。
+        $cp = New-Object System.Windows.Controls.TextBlock
+        $cp.FontSize = 10
+        $cp.Foreground = Brush '#0A84FF'
+        $cp.Cursor = 'Hand'
+        $cp.VerticalAlignment = 'Center'
+        $cp.Margin = '0,0,8,0'
+        if ([string]$s.url) { $cp.Text = '复制链接' } else { $cp.Text = '复制路径' }
+        $cp.Tag = $s
+        [System.Windows.Controls.Grid]::SetColumn($cp, 1)
+        $g.Children.Add($cp) | Out-Null
+        $cp.Add_MouseLeftButtonUp({
+            param($snd, $evt)
+            $src = $snd.Tag
+            $target = [string]$src.url
+            if (-not $target) { $target = [string]$src.path }
+            if (-not $target) {
+                $SetStatus.Text = '这一项没有可复制的链接'
+                $SetStatus.Foreground = Brush '#FF9F0A'
+                return
+            }
+            if (Set-ClipboardText $target) {
+                $SetStatus.Text = '已复制「' + [string]$src.name + '」的链接，粘到手机日历里订阅即可'
+                $SetStatus.Foreground = Brush '#30D158'
+            } else {
+                $SetStatus.Text = '剪贴板被别的程序占着，再点一次'
+                $SetStatus.Foreground = Brush '#FF9F0A'
+            }
+        })
+
         $x.Tag = [string]$s.id
-        [System.Windows.Controls.Grid]::SetColumn($x, 1)
+        [System.Windows.Controls.Grid]::SetColumn($x, 2)
         $g.Children.Add($x) | Out-Null
 
         $x.Add_MouseLeftButtonUp({
@@ -3065,11 +3407,16 @@ function Build-Ics {
     [void]$lines.Add('X-WR-CALNAME:beacon')
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
     $count = 0
+    $script:ExportSeen = @{}
 
     foreach ($e in @($script:Events)) {
         if (-not $e -or -not $e.start) { continue }
         $st = [string]$e.start
         if ($st -notmatch '^\d{4}-\d{2}-\d{2}T') { continue }
+        # 导出去重：同名同起只写一条（合并清单里不该出现两节一样的课）
+        $uKey = ([string]$e.title).ToLowerInvariant() + '|' + $st
+        if ($script:ExportSeen.ContainsKey($uKey)) { continue }
+        $script:ExportSeen[$uKey] = $true
         [void]$lines.Add('BEGIN:VEVENT')
         [void]$lines.Add('UID:' + (New-IcsUid ($st + '|' + [string]$e.title)))
         [void]$lines.Add('DTSTAMP:' + $stamp)
@@ -3090,7 +3437,7 @@ function Build-Ics {
         if ($due -notmatch '^\d{4}-\d{2}-\d{2}$') { continue }
         $noteText = [string]$n.text
 
-        # 时间规则（T0086 定的）：备注里写了 HH:mm 就用它；没写就落到晚上 22:00。
+        # 时间规则（KJ 定的）：备注里写了 HH:mm 就用它；没写就落到晚上 22:00。
         # 时长：写了「X 小时 / X分钟」按它算，没写就一小时。
         $hh = 22; $mm = 0
         $tm = [regex]::Match($noteText, '(?<!\d)([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d)')
@@ -3129,6 +3476,19 @@ function Build-Ics {
     return [pscustomobject]@{ text = (($lines -join $nl) + $nl); count = $count }
 }
 
+function Save-MergedIcs {
+    # 固定副本：不管点不点「导出」，合并结果都躺在 export\beacon-merged.ics 里。
+    # 手机那边每次从同一个地方拿（同步盘搬一次，或者手动传一次），不用记上次存到哪。
+    try {
+        $built = Build-Ics
+        if ($built.count -eq 0) { return 0 }
+        $dir = Join-Path $Base 'export'
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [System.IO.File]::WriteAllText((Join-Path $dir 'beacon-merged.ics'), $built.text, (New-Object System.Text.UTF8Encoding($false)))
+        return $built.count
+    } catch { return 0 }
+}
+
 function Export-Ics {
     try {
         $built = Build-Ics
@@ -3148,12 +3508,32 @@ function Export-Ics {
         if ($dlg.ShowDialog() -ne $true) { return }
 
         [System.IO.File]::WriteAllText($dlg.FileName, $built.text, (New-Object System.Text.UTF8Encoding($false)))
-        $SetStatus.Text = '已导出 ' + $built.count + ' 条 → ' + [System.IO.Path]::GetFileName($dlg.FileName)
+        # 固定副本：手机那边每次从同一个地方拿，不用记上次存到哪
+        try {
+            [System.IO.File]::WriteAllText((Join-Path $expDir 'beacon-merged.ics'), $built.text, (New-Object System.Text.UTF8Encoding($false)))
+        } catch {}
+        $SetStatus.Text = '已导出 ' + $built.count + ' 条 → ' + [System.IO.Path]::GetFileName($dlg.FileName) + '（副本 export\beacon-merged.ics）'
         $SetStatus.Foreground = Brush '#30D158'
     } catch {
         $SetStatus.Text = '导出失败：' + $_.Exception.Message
         $SetStatus.Foreground = Brush '#FF453A'
     }
+}
+
+function Set-ClipboardText([string]$text) {
+    # 2026-11-30：Clipboard.SetText 在别的程序短暂占用剪贴板时会抛，重试几次就过得去。
+    # DataObject + copy=true：写完即便本程序退出，内容也还在。
+    for ($i = 0; $i -lt 6; $i++) {
+        try {
+            $dp = New-Object System.Windows.DataObject
+            $dp.SetText($text)
+            [System.Windows.Clipboard]::SetDataObject($dp, $true)
+            return $true
+        } catch {
+            Start-Sleep -Milliseconds 120
+        }
+    }
+    return $false
 }
 
 function Import-IcsSource {
@@ -3218,6 +3598,68 @@ function Import-IcsSource {
     } catch {
         $SetStatus.Text = '下载失败：' + $_.Exception.Message
         $SetStatus.Foreground = Brush '#FF453A'
+    }
+}
+
+# ---------------------------------------------------------------- 本地 .ics 文件
+# 2026-11-30 KJ：要能直接喂本地文件（学校导出的 .ics 往往是一份文件，不是链接）。
+# 存成 kind=file + path，刷新时从盘上重读 —— 他把新导出的同名文件覆盖进去就自动跟上。
+function Add-IcsFileSource([string]$path) {
+    $text = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+    if ($text -notmatch 'BEGIN:VCALENDAR') { throw '里面没有 VCALENDAR' }
+    $evs = @(Parse-IcsText $text)
+    if ($evs.Count -eq 0) { throw '里面没有可用事件' }
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($path)
+    if (-not $name) { $name = '本地日历' }
+    $src = [pscustomobject]@{
+        id     = [guid]::NewGuid().ToString()
+        kind   = 'file'
+        name   = $name
+        path   = $path
+        added  = (Get-Date).ToString('o')
+        events = $evs
+    }
+    $script:Sources = @($script:Sources) + $src
+    return $evs.Count
+}
+
+function Import-IcsFiles {
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Filter = 'iCalendar (*.ics)|*.ics|所有文件 (*.*)|*.*'
+    $dlg.Multiselect = $true
+    $dlg.Title = '选一个或多个 .ics 日历'
+    $init = ''
+    try { $init = Join-Path $env:USERPROFILE '.dsh\user-schedule' } catch {}
+    if ($init -and (Test-Path $init)) { $dlg.InitialDirectory = $init }
+    if ($dlg.ShowDialog() -ne $true) { return }
+
+    $okFiles = 0
+    $okEvents = 0
+    $bad = @()
+    foreach ($f in @($dlg.FileNames)) {
+        try {
+            $n = Add-IcsFileSource $f
+            $okFiles++
+            $okEvents += $n
+        } catch {
+            $bad += ([System.IO.Path]::GetFileName($f) + '：' + $_.Exception.Message)
+        }
+    }
+    Save-Sources $script:Sources
+    Rebuild-Events
+    [void](Save-MergedIcs)
+    if ($okFiles -gt 0) {
+        Render-Settings
+        Render-Classes
+        Render-Month
+        $SetStatus.Text = "导入了 $okFiles 个文件、$okEvents 个事件"
+        $SetStatus.Foreground = Brush '#30D158'
+    }
+    if ($bad.Count -gt 0) {
+        $head = '跳过：'
+        if ($okFiles -eq 0) { $head = '没导入：' }
+        $SetStatus.Text = $head + ($bad -join '；')
+        $SetStatus.Foreground = Brush '#FF9F0A'
     }
 }
 
@@ -3319,7 +3761,7 @@ function Expand-Orb {
 
     $script:IsOpen = $true
 
-    # 2026-11-25 T0086：锁着的时候从托盘 / 托盘左键 / ctl 展开，主窗仍是穿透的，✕ 点不动。
+    # 2026-11-25 KJ：锁着的时候从托盘 / 托盘左键 / ctl 展开，主窗仍是穿透的，✕ 点不动。
     # 只有点补丁窗里那几个按钮才会顺手解除穿透，别的入口全漏。所以统一放在这里：
     # 锁着展开 = 临时看一眼（peek），必须可点；收起时 Collapse-Orb 会把穿透还回去。
     if ($script:Locked) { $script:PeekOpen = $true; Hide-UnlockPatch }
@@ -3357,7 +3799,7 @@ function Expand-Orb {
     $OrbView.Visibility = 'Collapsed'
     $PanelView.Visibility = 'Visible'
 
-    # 2026-11-23 T0086：面板一展开，那几个世界时钟的条正好压在面板上。先收起来，
+    # 2026-11-23 KJ：面板一展开，那几个世界时钟的条正好压在面板上。先收起来，
     # 收起面板时再按原来的开关状态还回去 —— 不能问都不问直接关掉，他可能是特意开着的。
     if ($script:ClockOpen) {
         $script:ClockResume = $true
@@ -3504,6 +3946,13 @@ $metricTimer.Add_Tick({
 })
 $metricTimer.Start()
 
+# mouse battery: low-frequency HID poll (5~10 min, set in Settings; no Synapse)
+$script:MouseBatTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:MouseBatTimer.Interval = [TimeSpan]::FromMinutes([double]$script:MouseIntervalMin)
+$script:MouseBatTimer.Add_Tick({ Update-MouseBattery })
+$script:MouseBatTimer.Start()
+try { Update-MouseBattery } catch {}
+
 # ---------------------------------------------------------------- graceful shutdown
 # The tray icon only goes away if the process disposes it itself; Stop-Process leaves a
 # ghost. Every shutdown path therefore funnels through this one function.
@@ -3592,7 +4041,7 @@ function Invoke-CtlCommand([string]$Verb, [string]$Arg) {
         'dump'     { Dump-AgendaUi; Write-CtlResult 'dump' 'ok' }
         'ping'     { Write-CtlResult 'ping' 'ok' }
         'clocks'   { Show-WorldClocks (-not $script:ClockOpen) -persist $true; Write-CtlResult 'clocks' $(if ($script:ClockOpen) { 'on' } else { 'off' }) }
-        'settings' { if (-not $sw.IsVisible) { $sw.Show() | Out-Null }; try { $sw.Owner = $w } catch {}; Set-ToolWindowFor $sw; Select-Pane 'clock'; Render-ClockList; Write-CtlResult 'settings' 'ok' }
+        'settings' { Show-SettingsWindow; Select-Pane 'clock'; Render-ClockList; Write-CtlResult 'settings' 'ok' }
         'fullscreen' { Check-FullScreen; Write-CtlResult 'fullscreen' $(if ($script:FullScreen) { 'on' } else { 'off' }) }
         'state'    { Write-CtlResult 'state' ("locked=" + $script:Locked + " open=" + $script:IsOpen + " ct=" + $script:ClickThrough + " fs=" + $script:FullScreen + " peek=" + $script:PeekOpen + " patch=" + $(if ($script:UnlockWin) { [string]$script:UnlockWin.IsVisible } else { 'none' })) }
         default    { Write-CtlResult $Verb 'unknown' }
@@ -3655,16 +4104,27 @@ $watchTimer.Add_Tick({
 $watchTimer.Start()
 
 # ---------------------------------------------------------------- 22:00 auto refresh of imported sources
-function Refresh-AllSources {
+function Refresh-AllSources([switch]$FilesOnly) {
     if (@($script:Sources).Count -eq 0) { return }
     $newList = @()
     foreach ($s in $script:Sources) {
         try {
-            $resp = Invoke-WebRequest -Uri $s.url -UseBasicParsing -TimeoutSec 25
-            $text = [string]$resp.Content
-            if ($text -match 'BEGIN:VCALENDAR') {
-                $evs = @(Parse-IcsText $text)
-                if ($evs.Count -gt 0) { $s.events = $evs }
+            if ("$($s.kind)" -eq 'file' -and $s.path) {
+                # 本地文件：从盘上重读（覆盖成新导出的就自动跟上）
+                if (Test-Path ([string]$s.path)) {
+                    $text = [System.IO.File]::ReadAllText([string]$s.path, [System.Text.Encoding]::UTF8)
+                    if ($text -match 'BEGIN:VCALENDAR') {
+                        $evs = @(Parse-IcsText $text)
+                        if ($evs.Count -gt 0) { $s.events = $evs }
+                    }
+                }
+            } elseif (-not $FilesOnly) {
+                $resp = Invoke-WebRequest -Uri $s.url -UseBasicParsing -TimeoutSec 25
+                $text = [string]$resp.Content
+                if ($text -match 'BEGIN:VCALENDAR') {
+                    $evs = @(Parse-IcsText $text)
+                    if ($evs.Count -gt 0) { $s.events = $evs }
+                }
             }
         } catch {}
         $newList += $s
@@ -3673,6 +4133,7 @@ function Refresh-AllSources {
     Save-Sources $script:Sources
     Rebuild-Events
     if ($script:IsOpen) { Render-Classes; Render-Month }
+    [void](Save-MergedIcs)
 }
 
 $script:LastAutoRefresh = ''
@@ -3688,6 +4149,8 @@ $refreshTimer.Add_Tick({
         }
     }
 })
+# 启动先把本地文件来源重读一遍（不碰网络）：覆盖了同名 .ics 之后重启就跟上
+try { Refresh-AllSources -FilesOnly } catch {}
 $refreshTimer.Start()
 
 # A crash used to leave nothing behind. Log it (do not swallow: behaviour stays the same).
